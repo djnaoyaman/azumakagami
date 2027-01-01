@@ -1,0 +1,36 @@
+.bookmark-transfer {
+  box-sizing: border-box;
+  inline-size: min(calc(100% - 2rem), 44rem);
+  margin: 1.25rem auto 2rem;
+  padding: 1rem 1.25rem;
+  border: 1px solid currentColor;
+  border-radius: .5rem;
+}
+.bookmark-transfer summary {
+  cursor: pointer;
+  font-weight: 600;
+}
+.bookmark-transfer p { margin-block: .65rem; }
+.bookmark-transfer label { display: block; }
+.bookmark-transfer-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: stretch;
+  gap: .5rem;
+  margin-block: .4rem;
+}
+.bookmark-transfer input,
+.bookmark-transfer button {
+  min-block-size: 2.75rem;
+  padding: .45rem .65rem;
+  border: 1px solid currentColor;
+  border-radius: .25rem;
+  font: inherit;
+  color: CanvasText;
+  background: Canvas;
+}
+.bookmark-transfer input { flex: 1 1 17rem; min-inline-size: 0; }
+.bookmark-transfer button:not(:disabled) { cursor: pointer; }
+.bookmark-transfer :focus-visible { outline: 2px solid currentColor; outline-offset: 2px; }
+.bookmark-transfer [aria-invalid=true] { border-width: 2px; }
+.bookmark-transfer [role=status]:empty { margin: 0; }

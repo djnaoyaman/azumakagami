@@ -1,0 +1,545 @@
+name: Publish reviewed Azumakagami editions
+on:
+  workflow_dispatch:
+    inputs:
+      control_pr:
+        description: Approved workflow-only PR following the original import
+        required: true
+        type: string
+      expected_revision:
+        description: Exact two-parent merge SHA of the reviewed edition on main
+        required: true
+        type: string
+      receipt_sha256:
+        description: SHA256 of the signed edition record after independent verification of the original evidence
+        required: true
+        type: string
+      approved_pr:
+        description: Merged pull request with an independent approval of its final head
+        required: true
+        type: string
+
+permissions: {}
+concurrency:
+  group: azumakagami-initial-pages
+  cancel-in-progress: false
+
+jobs:
+  package:
+    if: >-
+      github.event_name == 'workflow_dispatch' &&
+      github.repository == 'djnaoyaman/azumakagami' &&
+      github.ref == 'refs/heads/main' && github.ref_protected &&
+      github.run_attempt == 1
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      actions: read
+      pull-requests: read
+    outputs:
+      release_day: ${{ steps.check.outputs.release_day }}
+    steps:
+      - name: Prepare the reviewed checks without loading code from the edition
+        run: |
+          set -euo pipefail
+          cat > "$RUNNER_TEMP/release.py" <<'PY'
+          import hashlib
+          import json
+          import os
+          from pathlib import Path
+          import re
+          import subprocess
+          from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
+
+          repo, head = (os.environ[key] for key in ("GITHUB_REPOSITORY", "GITHUB_SHA"))
+          number = os.environ["APPROVED_PR"]
+          workflow_path = ".github/workflows/publish-pages.yml"
+          control_paths = {"README.md", workflow_path}
+          original_merge = "9fc4b91b75aea0652246047e623d2cd019c03e96"
+          original_review_head = "fd461946c645151a41ba247fd4e6d27ce43d2f15"
+          original_review_id = 6584129047
+          publication_app = ("azumakagami-publication[bot]", 376364932, "Bot")
+
+          def require(condition, message):
+              if not condition:
+                  raise SystemExit(message)
+
+          class NoRedirect(HTTPRedirectHandler):
+              def redirect_request(self, request, response, code, message, headers, location):
+                  return None
+
+          opener = build_opener(ProxyHandler({}), NoRedirect())
+
+          def github(endpoint):
+              url = f"https://api.github.com/repos/{repo}/{endpoint}"
+              request = Request(url, headers={
+                  "Authorization": "Bearer " + os.environ["GH_TOKEN"],
+                  "Accept": "application/vnd.github+json",
+                  "X-GitHub-Api-Version": "2022-11-28",
+                  "User-Agent": "Azumakagami Pages release",
+              })
+              with opener.open(request, timeout=30) as response:
+                  return json.load(response)
+
+          def is_oid(value):
+              return isinstance(value, str) and re.fullmatch(r"[0-9a-f]{40}", value)
+
+          def signed_commit(sha):
+              commit = github(f"commits/{sha}")
+              tree = commit["commit"]["tree"]["sha"]
+              signature = commit["commit"]["verification"]
+              require(commit["sha"] == sha and is_oid(tree) and signature["verified"] is True
+                      and signature["reason"] == "valid", f"Commit {sha} must have a valid signature.")
+              return commit, tree
+
+          def identity(user):
+              return user.get("login"), user.get("id"), user.get("type")
+
+          def approved_merge(pr_number, merge_sha, *, expected_head=None, expected_review=None, first_parent=None, branch=None):
+              merge, merge_tree = signed_commit(merge_sha)
+              pr = github(f"pulls/{pr_number}")
+              review_head = pr["head"]["sha"]
+              require(pr["number"] == pr_number and pr["merged"] is True and pr["merged_at"]
+                      and pr["merge_commit_sha"] == merge_sha
+                      and identity(pr["merged_by"]) == owner
+                      and pr["base"]["ref"] == "main" and pr["base"]["repo"]["full_name"] == repo
+                      and pr["head"]["repo"]["full_name"] == repo and is_oid(review_head),
+                      f"PR #{pr_number} must be merged into its own main at {merge_sha}.")
+              if expected_head is not None:
+                  require(pr["head"]["ref"] == "import-existing-20270101" and review_head == expected_head,
+                          "The original import PR must match its frozen head.")
+              if first_parent is not None:
+                  parents = [parent["sha"] for parent in merge["parents"]]
+                  require(pr["head"]["ref"] == branch
+                          and review_head != first_parent and review_head != original_review_head
+                          and parents == [first_parent, review_head],
+                          "Require a two-parent merge with the exact starting commit and reviewed head.")
+
+              review_commit, review_tree = signed_commit(review_head)
+              require(review_tree == merge_tree, f"PR #{pr_number} merge differs from the reviewed tree.")
+              author = review_commit.get("author") or {}
+              pushed_by = author.get("id")
+              require(type(pushed_by) is int and (review_commit.get("committer") or {}).get("login") == "web-flow",
+                      f"The final change in PR #{pr_number} must be a verified GitHub-authored commit.")
+              if first_parent is not None:
+                  require(identity(pr["user"]) == identity(author) == publication_app,
+                          "The PR and its signed head must be authored by the publication App.")
+                  require([parent["sha"] for parent in review_commit["parents"]] == [first_parent],
+                          "Expected a single signed change from the previous merge.")
+
+              reviews = github(f"pulls/{pr_number}/reviews?per_page=100")
+              require(isinstance(reviews, list) and len(reviews) < 100, "Review evidence is incomplete.")
+              decisive = {}
+              for review in reviews:
+                  if review["state"] in ("APPROVED", "CHANGES_REQUESTED", "DISMISSED") and review["user"]:
+                      decisive[review["user"]["id"]] = review
+              excluded = {pr["user"]["id"], pushed_by}
+              approval = next((review for user_id, review in decisive.items()
+                               if user_id not in excluded and review["state"] == "APPROVED"
+                               and identity(review["user"]) == owner
+                               and review["author_association"] == "OWNER"
+                               and review["commit_id"] == review_head and review["submitted_at"]
+                               and review_commit["commit"]["committer"]["date"] <= review["submitted_at"] <= pr["merged_at"]
+                               and (first_parent is None or review["submitted_at"] >= github(f"commits/{first_parent}")["commit"]["committer"]["date"])
+                               and (expected_review is None or review["id"] == expected_review)), None)
+              require(approval is not None,
+                      f"An independent authorized reviewer must approve the exact head in PR #{pr_number} before merge.")
+              print(f"Verified signed merge {merge_sha}, merged PR #{pr_number}, review {approval['id']}.")
+              return merge_tree
+
+          from datetime import datetime, timedelta, timezone
+          import xml.etree.ElementTree as ET
+
+          owner = ("djnaoyaman", 284261810, "User")
+          original_run = 53164571105
+          receipt_path = ".github/edition.json"
+          control_paths.add(receipt_path)
+          control_number = os.environ["CONTROL_PR"]
+          receipt_pin = os.environ["RECEIPT_SHA256"]
+          format_number = r"[1-9][0-9]{0,9}"
+          require(all(re.fullmatch(format_number, x) for x in (number, control_number))
+                  and 1 < int(control_number) < int(number) and is_oid(head)
+                  and head == os.environ["EXPECTED_REVISION"] and head != original_merge,
+                  "Specify the distinct approved control and edition PRs, and exact signed main.")
+          require(os.environ["GITHUB_ACTOR_ID"] == str(owner[1]) and os.environ["GITHUB_RUN_ATTEMPT"] == "1",
+                  "Only a first dispatch by the authorized administrator is accepted.")
+
+          def current():
+              ref = github("git/ref/heads/main")
+              require(ref["ref"] == "refs/heads/main" and ref["object"]["sha"] == head, "Dispatch is stale.")
+
+          def previous_release():
+              path = "actions/workflows/publish-pages.yml/runs?branch=main&event=workflow_dispatch&per_page=100"
+              history = github(path)["workflow_runs"]
+              mine = int(os.environ["GITHUB_RUN_ID"])
+              require(history and history[0]["id"] == mine and history[0]["head_sha"] == head
+                      and history[0]["run_attempt"] == 1, "Current dispatch is not the latest run.")
+              previous = next((r for r in history if r["conclusion"] == "success"), None)
+              require(previous and previous["head_sha"] != head and is_oid(previous["head_sha"])
+                      and previous["run_attempt"] == 1 and previous["path"] == workflow_path
+                      and previous["event"] == "workflow_dispatch" and previous["head_branch"] == "main",
+                      "The previous verified publication has changed.")
+              for r in history[1:history.index(previous)]:
+                  require(r["status"] == "completed", "Competing publication.")
+                  jobs = github(f"actions/runs/{r['id']}/jobs?filter=all&per_page=100")
+                  require(jobs["total_count"] == len(jobs["jobs"]) and all(
+                      j["name"] == "package" or (j["name"] == "Deploy verified Pages artifact"
+                      and j["conclusion"] == "skipped") for j in jobs["jobs"]),
+                      "Previous deployment needs reconciliation.")
+
+              jobs = github(f"actions/runs/{previous['id']}/jobs?filter=latest")["jobs"]
+              require(any(job["name"] == "Deploy verified Pages artifact" and job["conclusion"] == "success"
+                          for job in jobs), "No successful deployment for previous release.")
+              return previous["id"], previous["head_sha"]
+
+          current()
+          predecessor, live_base = previous_release()
+          original_tree = approved_merge(1, original_merge, expected_head=original_review_head,
+                                         expected_review=original_review_id)
+          require(original_tree == "979068bf1b475f4a4ea8253bb0d8bfc13ef25459", "Original tree differs.")
+          control_pr = github(f"pulls/{control_number}")
+          control = control_pr["merge_commit_sha"]
+          require(is_oid(control) and control not in (head, original_merge), "Control PR alone cannot publish.")
+          control_tree = approved_merge(int(control_number), control, first_parent=original_merge,
+                                        branch="publication-control-20270102")
+          if predecessor == original_run:
+              require(live_base == original_merge, "Previous import changed.")
+              parent, parent_tree = control, control_tree
+          else:
+              require(live_base not in (original_merge, control), "Unexpected publication predecessor.")
+              parent = live_base
+              _, parent_tree = signed_commit(parent)
+          edition = github(f"pulls/{number}")
+          match = re.fullmatch(r"(edition|catalogue)-(208[2-7])-(208[2-7])", edition["head"]["ref"])
+          require(match is not None, "This release is limited to the preserved six episodes.")
+          kind, first, last = match[1], int(match[2]), int(match[3])
+          require(first <= last, "Invalid episode range.")
+          tree = approved_merge(int(number), head, first_parent=parent, branch=match[0])
+          require(edition["merged_at"] > control_pr["merged_at"], "Unexpected merge order.")
+
+          runner_temp = Path(os.environ["RUNNER_TEMP"])
+          mirror = runner_temp / "release-source.git"
+          public = runner_temp / "verified-pages-site"
+          git_env = {key: value for key, value in os.environ.items() if key != "GH_TOKEN"}
+          git_env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL="/dev/null",
+                         GIT_INDEX_FILE=str(runner_temp / "verified-pages.index"), GIT_TERMINAL_PROMPT="0")
+          subprocess.run(["git", "init", "--quiet", "--bare", str(mirror)], env=git_env, check=True)
+
+          def git(*arguments, data=None):
+              return subprocess.run(["git", *arguments], input=data, cwd=mirror, env=git_env,
+                                    stdout=subprocess.PIPE, check=True).stdout
+
+          git("-c", "protocol.allow=never", "-c", "protocol.https.allow=always",
+              "-c", "http.followRedirects=false", "fetch", "--quiet", "--no-tags", "--depth=1",
+              f"https://github.com/{repo}.git", head, control, parent, original_merge)
+          for sha, expected_tree in ((head, tree), (control, control_tree), (parent, parent_tree), (original_merge, original_tree)):
+              require(git("rev-parse", f"{sha}^{{tree}}").decode().strip() == expected_tree,
+                      "Git returned a different approved tree.")
+
+          PY
+      - name: Verify signed control and edition approvals, evidence, images and inventory
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CONTROL_PR: ${{ inputs.control_pr }}
+          EXPECTED_REVISION: ${{ inputs.expected_revision }}
+          RECEIPT_SHA256: ${{ inputs.receipt_sha256 }}
+          APPROVED_PR: ${{ inputs.approved_pr }}
+        run: |
+          set -euo pipefail
+          cat >> "$RUNNER_TEMP/release.py" <<'PY'
+          def strict_json(raw):
+              def pairs(rows):
+                  require(len(dict(rows)) == len(rows), "Duplicate receipt field.")
+                  return dict(rows)
+              return json.loads(raw.decode("utf-8"), object_pairs_hook=pairs)
+
+          def digest(value):
+              return isinstance(value, str) and re.fullmatch("[0-9a-f]{64}", value) and len(set(value)) > 1
+
+          def check_receipt(raw):
+              require(0 < len(raw) <= 16384 and digest(receipt_pin)
+                      and hashlib.sha256(raw).hexdigest() == receipt_pin, "Independent receipt digest differs.")
+              r = strict_json(raw)
+              required = {"kind", "schema", "repository", "base", "previous_run", "first", "last", "day_jst",
+                          "public_tree", "files", "bytes", "evidence", "images"}
+              require(set(r) == required and r["schema"] == "edition-v1" and r["repository"] == repo
+                      and r["base"] == parent and r["kind"] == kind and r["previous_run"] == predecessor
+                      and type(r["first"]) is type(r["last"]) is type(r["previous_run"]) is int and r["first"] == first and r["last"] == last and is_oid(r["public_tree"])
+                      and type(r["files"]) is int and r["files"] == 2151 + last - 2081
+                      and type(r["bytes"]) is int and 0 < r["bytes"] < 950_000_000,
+                      "Invalid release scope or capacity.")
+              require(r["day_jst"] == datetime.now(timezone(timedelta(hours=9))).date().isoformat(),
+                      "Day in Japan is not the approved publication day.")
+              # Non-secret fingerprints only. Independently validate the signed originals BEFORE
+              # approval and dispatch. A fingerprint alone never constitutes a signature.
+              required_proofs = {"exclusive_lock", "adoption", "independent_review", "q04_correction",
+                                 "signed_preflight", "publication_authority"} | {f"Q{i:02}" for i in range(1, 10)}
+              if kind == "catalogue":
+                  required_proofs = {"exclusive_lock", "independent_review", "signed_Q10", "publication_authority", "scope_check"}
+              elif parent != control:
+                  required_proofs |= {"prior_Q10", "catalogue_live", "prior_lock_release"}
+              proofs = r["evidence"]
+              require(set(proofs) == required_proofs and all(digest(v) for v in proofs.values())
+                      and len(set(proofs.values())) == len(proofs),
+                      "Missing release, exclusive lock, approval or quality record.")
+              require(set(r["images"]) == {str(n) for n in range(first, last+1)}, "Image scope differs.")
+              return r
+
+          def check_changes(changed):
+              allowed = {receipt_path: "A" if parent == control else "M", f"azumakagami/{first-1}.html": "M", "azumakagami/index.html": "M",
+                         "sitemap.xml": "M", **{f"azumakagami/{n}.html": "A" for n in range(first, last+1)}}
+              if kind == "catalogue":
+                  allowed = {path: "M" for path in [receipt_path, "gallery/gallery-data.json", "gallery/sitemap.xml",
+                                                   "gallery/volumes/18.html", "gallery/volumes/index.html"]}
+              parts = changed.decode("utf-8").split("\0")
+              require(parts[-1] == "" and len(parts) == 2*len(allowed)+1
+                      and dict(zip(parts[1::2], parts[:-1:2])) == allowed,
+                      "Only contiguous episodes, links, contents, sitemap and the release record are permitted.")
+
+          def source(name, ref=head):
+              return git("show", ref+":"+name)
+
+          def validate_pages(r):
+              root = "https://djnaoyaman.github.io/azumakagami/azumakagami/"
+              contents = source("azumakagami/index.html").decode()
+              ns = "{http://www.sitemaps.org/schemas/sitemap/0.9}"
+              def sitemap(ref):
+                  nodes = ET.fromstring(source("sitemap.xml", ref))
+                  table = {item.findtext(ns+"loc"): item.findtext(ns+"lastmod") for item in nodes}
+                  require(len(table) == len(nodes) and None not in table, "Unexpected sitemap entries.")
+                  return table
+              before, after = sitemap(parent), sitemap(head)
+              expect = {root+str(n)+".html" for n in range(first, last+1)}
+              require(set(after) == set(before) | expect and all(after[url] == r["day_jst"] for url in expect)
+                      and all(after[url] == value for url, value in before.items() if url not in {root, root+f"{first-1}.html"}),
+                      "Unexpected sitemap change.")
+              require(after[root] == r["day_jst"] and after[root+f"{first-1}.html"] == r["day_jst"], "Stale navigation dates.")
+              previous = source(f"azumakagami/{first-1}.html").decode()
+              require(re.findall(r'href="([0-9]{3,4})\.html"', contents) == [f"{n:03}" for n in range(1, last+1)],
+                      "The table of contents is not contiguous.")
+              approved_images = {2082: {'jpg': '441f4badf68e36393cac7fd7c2397e803a7dda64dc7d3a53972e4b96c2792e64', 'webp': '55deaea3944534a3def55b8a5f1f8e323affd3f0ecc1d942f8d1c665ed7c8b01'}, 2083: {'jpg': '87e37f81074f59416a1538ab51db96307b6d1d7a4323f26174b4c061a7dc79ba', 'webp': '6e0c656b47fcdc8300c7d0d36baa3eb85b79e2a561f595f1ee890d6251b197e8'}, 2084: {'jpg': 'a459bea6b21c7f3fa21c8436564de23cc8cd81ada86ba1a85d3a387f091c2a50', 'webp': 'da4c895265c07c33c853b6b5967192effb6faaa713c946da03e4db2ec635adf4'}, 2085: {'jpg': '6b4070a46e702358a1289aaa1e3beb322413eaafa23afc1378b4f050499c1a9d', 'webp': 'ca3d77f100a95d327ba80b1b8f0a288e8ee70673d6600b931f8e5d1b5ebcc58a'}, 2086: {'jpg': 'acaa6c4426de973d2e969cf74fd0ec50155a17a5b531dc75b68a46d113c0ab46', 'webp': 'b5b4a17a30fd6feca3862cba7c956516f801777be398448a6c7750a2f8c8159c'}, 2087: {'jpg': 'd703088ee9148f2215948f0448541e9cde9afad55a7156058f62412fe3d340fe', 'webp': 'c4519885a4e05064e8487e7862870138c84644a9af796eb37c8dc29c144cd7d6'}}
+              for n in range(first, last+1):
+                  article = source(f"azumakagami/{n}.html").decode()
+                  require(f'href="{n}.html"' in previous and f'href="{n-1}.html"' in article
+                          and f'<link rel="canonical" href="{root}{n}.html">' in article
+                          and f'data-episode="{n}.html"' in article
+                          and f'<time datetime="{r["day_jst"]}">{r["day_jst"]}</time>' in article,
+                          f"Article navigation, identity or date differs at {n}.")
+                  previous = article
+                  pair = r["images"][str(n)]
+                  require(set(pair) == {"webp", "jpg"}, "An illustration and its card are required.")
+                  for kind, item in pair.items():
+                      require(set(item) == {"url", "size", "blob", "sha256"} and digest(item["sha256"])
+                              and type(item["size"]) is int and is_oid(item["blob"]), "Invalid image record.")
+                      url, size, blob = item["url"], item["size"], item["blob"]
+                      pin = hashlib.sha256(f"{url}\n{size}\n{blob}\n{item['sha256']}".encode()).hexdigest()
+                      require(pin == approved_images[n][kind] and (('src="' if kind == 'webp' else 'content="') + url + '"') in article,
+                              "Use only the exact pre-delivered image and card for each episode.")
+                      req = Request(url, headers={"Cache-Control": "no-cache", "User-Agent": "Azumakagami Pages release"})
+                      with opener.open(req, timeout=30) as response:
+                          data = response.read(size+1)
+                          require(response.status == 200 and response.headers.get_content_type() ==
+                                  ("image/webp" if kind == "webp" else "image/jpeg")
+                                  and len(data) == size and hashlib.sha256(data).hexdigest() == item["sha256"]
+                                  and hashlib.sha1(f"blob {size}\0".encode()+data).hexdigest() == blob,
+                                  f"Pre-delivered image differs at {n}.")
+              require(f'href="{last+1}.html"' not in previous, "The final article points past the approved edition.")
+
+          def diff(a, b):
+              return git("diff-tree", "--no-commit-id", "--name-status", "--no-renames", "-r", "-z", a, b)
+
+          require(diff(original_merge, control) == b"M\0" + workflow_path.encode() + b"\0",
+                  "Control PR changed content.")
+
+          def verify_sequence(r):
+              require(source(workflow_path, parent) == source(workflow_path, control),
+                      "Unexpected change to the single publication workflow.")
+              if parent == control:
+                  require(kind == "edition" and first == 2082, "Begin with episode 2082.")
+                  return
+              prior = strict_json(source(receipt_path, parent))
+              require(prior["schema"] == "edition-v1" and prior["repository"] == repo, "Wrong prior receipt.")
+              shared = "exclusive_lock" if kind == "catalogue" else "prior_Q10"
+              require(not ({v for k, v in r["evidence"].items() if k != shared} & set(prior["evidence"].values())),
+                      "The preceding authorization may not be reused.")
+              if kind == "edition":
+                  require(prior["kind"] == "catalogue" and prior["last"] + 1 == first
+                          and prior["evidence"]["signed_Q10"] == r["evidence"]["prior_Q10"]
+                          and prior["evidence"]["exclusive_lock"] != r["evidence"]["exclusive_lock"],
+                          "The prior catalogue and signed Q10 must be complete, followed by a new lock.")
+              else:
+                  require(prior["kind"] == "edition" and (prior["first"],prior["last"]) == (first,last)
+                          and prior["images"] == r["images"]
+                          and prior["evidence"]["exclusive_lock"] == r["evidence"]["exclusive_lock"],
+                          "Catalogue not bound to the preceding release and exclusive lock.")
+
+          def check_catalogue(r):
+              path = "gallery/gallery-data.json"
+              a, b = (strict_json(source(path, ref)) for ref in (parent, head))
+              require(set(a) == set(b) == {"schema", "source_commit", "entries"} and a["schema"] == b["schema"] == 1
+                      and b["source_commit"] == parent, "Wrong source commit or unsupported catalogue format.")
+              before, after = a["entries"], b["entries"]
+              require(len(before) == first-1 and after[:first-1] == before
+                      and [e["number"] for e in after] == list(range(1,last+1)), "Unexpected gallery inventory.")
+              listing = source("gallery/volumes/18.html").decode()
+              require(f"{last:,}点" in source("gallery/volumes/index.html").decode(), "Stale gallery count.")
+              for entry in after[first-1:]:
+                  n = entry["number"]
+                  pair = r["images"][str(n)]
+                  require(entry["volume"] == 18 and entry["image"] == pair["webp"]["url"]
+                          and entry["thumbnail"] == pair["jpg"]["url"] and f'id="episode-{n}"' in listing
+                          and entry["image"] in listing
+                          and entry["article"] == f"https://djnaoyaman.github.io/azumakagami/azumakagami/{n}.html",
+                          "Unexpected gallery item.")
+              site = ET.fromstring(source("gallery/sitemap.xml"))
+              prior = ET.fromstring(source("gallery/sitemap.xml",parent))
+              ns = "{http://www.sitemaps.org/schemas/sitemap/0.9}"
+              img_tag = "{http://www.google.com/schemas/sitemap-image/1.1}loc"
+              def volume_map(xml):
+                  return [(node.findtext(ns+"loc"),[i.text for i in node.iter(img_tag)]) for node in xml]
+              old = volume_map(prior)
+              require(old[-1][0].endswith("/volumes/18.html"), "Unexpected final volume.")
+              old[-1][1].extend(entry["image"] for entry in after[first-1:])
+              require(volume_map(site) == old, "Gallery routes or volume assignments changed.")
+              listed = [el.text for el in site.iter("{http://www.google.com/schemas/sitemap-image/1.1}loc")]
+              require(listed == [e["image"] for e in after], "Unexpected image sitemap.")
+
+          check_changes(diff(parent, head))
+          r = check_receipt(source(receipt_path))
+          verify_sequence(r)
+          if kind == "catalogue":
+              check_catalogue(r)
+          else:
+              validate_pages(r)
+          entries = []
+          controls = set()
+          for row in git("ls-tree", "-lr", "-z", "--full-tree", head).split(b"\0")[:-1]:
+              info, raw_path = row.split(b"\t", 1)
+              mode, obj_type, oid, size = info.split()
+              path = raw_path.decode("utf-8")
+              require(mode == b"100644" and obj_type == b"blob", "Unexpected file mode or object type.")
+              if path in control_paths:
+                  controls.add(path)
+                  continue
+              require("\\" not in path and all(part and not part.startswith(".") for part in path.split("/")),
+                      "Unexpected path in public content.")
+              entries.append((raw_path, path, oid, int(size)))
+          require(controls == control_paths, "Missing expected release control files.")
+          require(len(entries) == r["files"] and sum(entry[3] for entry in entries) == r["bytes"],
+                  "Published file count or byte total differs from the frozen inventory.")
+          index = b"".join(b"100644 " + oid + b"\t" + raw_path + b"\0" for raw_path, _, oid, _ in entries)
+          git("update-index", "-z", "--index-info", data=index)
+          require(git("write-tree").decode().strip() == r["public_tree"],
+                  "Public content tree differs from the frozen inventory.")
+          public.mkdir(mode=0o700)
+          for _, path, oid, size in entries:
+              blob = git("cat-file", "blob", oid.decode("ascii"))
+              require(len(blob) == size and hashlib.sha1(f"blob {size}\0".encode() + blob).hexdigest().encode() == oid,
+                      "Local Git returned unexpected content.")
+              destination = public / path
+              destination.parent.mkdir(parents=True, exist_ok=True)
+              with destination.open("xb") as stream:
+                  stream.write(blob)
+
+          current()
+          require(previous_release() == (predecessor, live_base), "Deployment changed during build.")
+          with open(os.environ["GITHUB_OUTPUT"],"a") as output:
+              print("release_day="+r["day_jst"], file=output)
+          print(f"Verified {len(entries)} public files for {kind} {first}–{last} at tree {r['public_tree']}.")
+          PY
+          python3 -IB "$RUNNER_TEMP/release.py"
+      - name: Upload public files only
+        id: upload
+        uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5.0.1
+        with:
+          path: ${{ runner.temp }}/verified-pages-site
+          retention-days: 3
+
+  deploy:
+    name: Deploy verified Pages artifact
+    needs: package
+    if: >-
+      github.event_name == 'workflow_dispatch' &&
+      github.repository == 'djnaoyaman/azumakagami' &&
+      github.ref == 'refs/heads/main' && github.ref_protected &&
+      github.run_attempt == 1
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - name: Verify the three gallery deployments and live bytes
+        run: |
+          python3 - <<'PY'
+          import hashlib
+          import json
+          from urllib.parse import quote
+          from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
+
+          class NoRedirect(HTTPRedirectHandler):
+              def redirect_request(self, request, response, code, message, headers, location):
+                  return None
+
+          opener = build_opener(ProxyHandler({}), NoRedirect())
+
+          def get(url, accept):
+              return opener.open(Request(url, headers={
+                  "Accept": accept, "User-Agent": "Azumakagami Pages release", "Cache-Control": "no-cache",
+              }), timeout=30)
+
+          def api(base, endpoint):
+              with get(base + endpoint, "application/vnd.github+json") as response:
+                  return json.load(response)
+
+          expected = {
+              "azumakagami-images-01": ("167eb535202e1ace3cd301eab80a07f2cad8c1fa", 53156569324),
+              "azumakagami-images-02": ("c62af20baac0737e8c10b65db222e17d52af8e16", 53156682660),
+              "azumakagami-images-03": ("4f55e64f2801ebabb46652ed70d4cc75428a065e", 53156710857),
+          }
+          for gallery, probes in {
+              'azumakagami-images-01': [('index.html', 1039984, '55e40440ce66221d1b6ce784bf6f288c59a2355f6283f6a20c51cec6fac440c3'), ('chapter-03/episodes/489-episode.webp', 396192, 'f16ceb9ec67e881516473aa41fadf415062dfb4981013c96a274a8ac3df37b24')],
+              'azumakagami-images-02': [('index.html', 1108490, '99bcf7018638e2bdb4e0857154552f3e34078e6476343fdd1f1483ee377c108a'), ('chapter-04/episodes/1518-episode-857a2d2476e3.webp', 429664, '857a2d2476e32a78a335b0a514d74723c994f04e0ab6ebac5e0e722127477d19')],
+              'azumakagami-images-03': [('index.html', 77958, 'b816f9fea4dec458281dd89a2608629d9ed6b7a44e0d7bbe2a3cf1d7955babf1'), ('chapter-06/episodes/2048-episode-0eaa9764bc64.webp', 421734, '0eaa9764bc64711b88ebda201c32daf6fe6e52933c7bbb8c8befc15b852de1dd')],
+          }.items():
+              root = f"https://api.github.com/repos/djnaoyaman/{gallery}/"
+              ref = api(root, "git/ref/heads/main")
+              sha = ref["object"]["sha"]
+              runs = api(root, "actions/workflows/publish-pages.yml/runs?branch=main&event=workflow_dispatch&status=success&per_page=1")["workflow_runs"]
+              run = next((run for run in runs if run["head_sha"] == sha and run["run_attempt"] == 1), None)
+              if run is None or (sha, run["id"]) != expected[gallery]:
+                  raise SystemExit(f"{gallery} has no successful first-attempt Pages run at current main.")
+              jobs = api(root, f"actions/runs/{run['id']}/jobs?filter=latest")["jobs"]
+              if not any(job["name"] == "Deploy verified Pages artifact" and job["conclusion"] == "success" for job in jobs):
+                  raise SystemExit(f"{gallery} Pages deploy did not succeed.")
+              for path, size, digest in probes:
+                  suffix = "" if path == "index.html" else quote(path, safe="/")
+                  url = f"https://djnaoyaman.github.io/{gallery}/{suffix}"
+                  with get(url, "*/*") as response:
+                      body = response.read(size + 1)
+                  if len(body) != size or hashlib.sha256(body).hexdigest() != digest:
+                      raise SystemExit(f"{gallery} public bytes differ at {path}.")
+              print(f"Confirmed {gallery} Pages run {run['id']} and frozen bytes at public URLs.")
+          PY
+      - name: Confirm the approved main commit is still current
+        env:
+          EXPECTED_DAY: ${{ needs.package.outputs.release_day }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          test "$(TZ=Asia/Tokyo date +%F)" = "$EXPECTED_DAY"
+          current="$(curl -q --fail --silent --show-error --proto '=https' --max-time 30 \
+            -H "Authorization: Bearer $GH_TOKEN" \
+            -H 'Accept: application/vnd.github+json' \
+            "https://api.github.com/repos/$GITHUB_REPOSITORY/git/ref/heads/main" \
+            | jq -er '.object.sha')"
+          test "$current" = "$GITHUB_SHA"
+      - name: Deploy approved artifact to GitHub Pages
+        id: deploy
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1

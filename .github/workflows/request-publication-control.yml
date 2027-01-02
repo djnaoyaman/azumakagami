@@ -1,0 +1,147 @@
+# Run once by adding this file on migration-control after the environment
+# has been restricted to that branch and owner review, without admin bypass.
+# Never merge this file into main. Review and remove the temporary environment
+# credential after the PR. No checkout, Pages, merge or approval operations.
+name: Request the reviewed Azumakagami publication control change
+on:
+  push:
+    branches: [migration-control]
+    paths: ['.github/workflows/request-publication-control.yml']
+permissions: {}
+concurrency:
+  group: azumakagami-publication-bootstrap
+  cancel-in-progress: false
+jobs:
+  request:
+    if: >-
+      github.event_name == 'push' && github.repository == 'djnaoyaman/azumakagami' &&
+      github.repository_id == '1520234164' && github.actor_id == '284261810' &&
+      github.ref == 'refs/heads/migration-control' && github.run_attempt == 1 &&
+      github.event.before == 'b612c86b189c2b387ec20533f89c2d76563a0ebe' &&
+      !github.event.forced && !github.event.deleted
+    environment:
+      name: publication-request
+      deployment: false
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    steps:
+      - name: Require an explicit App credential
+        env:
+          CONFIGURED: ${{ secrets.AZUMAKAGAMI_PR_KEY != '' }}
+        run: test "$CONFIGURED" = true
+      - name: Obtain a short-lived installation token for the text repository only
+        id: app
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
+        with:
+          app-id: '6496134'
+          private-key: ${{ secrets.AZUMAKAGAMI_PR_KEY }}
+          owner: djnaoyaman
+          repositories: azumakagami
+          permission-contents: write
+          permission-pull-requests: write
+          permission-workflows: write
+          skip-token-revoke: false
+      - name: Open one signed configuration PR without merging or publishing
+        env:
+          APP_TOKEN: ${{ steps.app.outputs.token }}
+          INSTALL: ${{ steps.app.outputs.installation-id }}
+          SLUG: ${{ steps.app.outputs.app-slug }}
+        run: |
+          python3 -I -B - <<'PY'
+          import base64, hashlib, json, os, re, sys
+          from urllib.error import HTTPError
+          from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
+
+          repo = 'djnaoyaman/azumakagami'
+          root = '/repos/' + repo
+          branch = 'publication-control-20270102'
+          path = '.github/workflows/publish-pages.yml'
+          source = 'b612c86b189c2b387ec20533f89c2d76563a0ebe'
+          base = '9fc4b91b75aea0652246047e623d2cd019c03e96'
+          base_tree = '979068bf1b475f4a4ea8253bb0d8bfc13ef25459'
+          expected = '64daa3c306c5303c47f24b4d56f2eff3a2f4d116'
+          blob = 'c7d090ec10ed3f6fda8031f93ef076c36ffbea6d'
+          digest = '1f51f17f47c2d4f0a1a7ece577361f4ad5bf0a7736895883ebe5d7ac677f63f0'
+          actor = ('azumakagami-publication[bot]', 376364932, 'Bot')
+          def check(ok, label):
+              if not ok:
+                  sys.exit('Stopped: ' + label)
+          def identity(who):
+              return who['login'], who['id'], who['type']
+          class NoRedirect(HTTPRedirectHandler):
+              def redirect_request(self, *args):
+                  return None
+          net = build_opener(ProxyHandler({}), NoRedirect())
+          token = os.environ.pop('APP_TOKEN')
+          def api(endpoint, data=None):
+              req = Request('https://api.github.com' + endpoint,
+                  data=None if data is None else json.dumps(data).encode(),
+                  headers={'Authorization': 'Bearer ' + token, 'User-Agent': 'Azumakagami PR request',
+                           'Accept': 'application/vnd.github+json', 'Content-Type':'application/json',
+                           'X-GitHub-Api-Version':'2022-11-28'})
+              try:
+                  with net.open(req, timeout=25) as response:
+                      return json.load(response)
+              except HTTPError as error:
+                  sys.exit(f'Stopped: HTTP {error.code} on {endpoint}. Inspect state before any retry.')
+              except Exception:
+                  sys.exit('Stopped: response unavailable. Inspect state before any retry.')
+          def ref(name):
+              return api(root + '/git/ref/heads/' + name)['object']['sha']
+          def verified(oid, tree):
+              c = api(root + '/commits/' + oid)
+              v = c['commit']['verification']
+              check(c['sha'] == oid and c['commit']['tree']['sha'] == tree and
+                    v['verified'] is True and v['reason'] == 'valid', 'signature or tree')
+              return c
+          def check_refs():
+              check(ref('main') == base and ref('migration-control') == os.environ['GITHUB_SHA'], 'refs moved')
+          check(token and os.environ['INSTALL'] == '200199006' and
+                os.environ['SLUG'] == 'azumakagami-publication', 'App or installation')
+          scope = api('/installation/repositories?per_page=2')
+          check(scope['total_count'] == 1 and [(r['id'], r['full_name']) for r in scope['repositories']]
+                == [(1520234164, repo)], 'token scope')
+          check_refs()
+          verified(base, base_tree)
+          run = api(root + '/commits/' + os.environ['GITHUB_SHA'])
+          check([p['sha'] for p in run['parents']] == [source] and
+                [(x['filename'],x['status']) for x in run['files']] ==
+                [('.github/workflows/request-publication-control.yml','added')], 'unexpected request diff')
+          check(not api(root + '/pulls?state=open&base=main&per_page=1'), 'another open PR')
+          check(not api(root + '/git/matching-refs/heads/' + branch), 'request branch exists')
+          f = api(root + '/contents/' + path + '?ref=' + source)
+          check(f['type'] == 'file' and f['path'] == path and f['encoding'] == 'base64' and
+                f['sha'] == blob, 'candidate blob')
+          content = base64.b64decode(''.join(f['content'].split()), validate=True)
+          check(hashlib.sha256(content).hexdigest() == digest, 'candidate digest')
+          check_refs()
+          created = api(root + '/git/refs', {'ref':'refs/heads/' + branch,'sha': base})
+          check(created['ref'] == 'refs/heads/' + branch and created['object']['sha'] == base, 'branch creation')
+          mutation = '''mutation($input:CreateCommitOnBranchInput!){
+            createCommitOnBranch(input:$input){commit{oid signature{isValid state wasSignedByGitHub}}}
+          }'''
+          result = api('/graphql', {'query':mutation,'variables':{'input':{
+              'branch':{'repositoryNameWithOwner':repo,'branchName':branch},
+              'expectedHeadOid':base, 'message':{'headline':'Require separate approval and evidence for each edition'},
+              'fileChanges':{'additions':[{'path':path,'contents':base64.b64encode(content).decode()}]}}}})
+          check(not result.get('errors'), 'signed change rejected')
+          change = result['data']['createCommitOnBranch']['commit']
+          sha = change['oid']
+          check(re.fullmatch('[0-9a-f]{40}', sha) and
+                change['signature'] == {'isValid': True, 'state':'VALID','wasSignedByGitHub':True}, 'signing')
+          c = verified(sha, expected)
+          check(identity(c['author']) == actor and c['committer']['login'] == 'web-flow' and
+                [p['sha'] for p in c['parents']] == [base] and
+                [(x['filename'],x['status'],x['sha']) for x in c['files']] ==
+                [(path,'modified',blob)], 'signed commit scope')
+          check_refs()
+          check(ref(branch) == sha and not api(root + '/pulls?state=open&base=main&per_page=1'), 'ref or PR conflict')
+          pr = api(root + '/pulls', {'head':branch,'base':'main','maintainer_can_modify':False,
+              'title':'吾妻鏡の刊行設定を初回移行用から各版の承認・検証用に変更',
+              'body':f'変更は {path} のみです。本文・画像を変更せず、配信もしません。別担当者の承認が必要です。対象 {sha} / SHA-256 {digest}'})
+          check(identity(pr['user']) == actor and pr['state'] == 'open' and pr['head']['sha'] == sha and
+                pr['head']['ref'] == branch and pr['base']['ref'] == 'main' and pr['base']['sha'] == base and
+                pr['head']['repo']['full_name'] == pr['base']['repo']['full_name'] == repo, 'PR metadata')
+          check_refs()
+          print('Review required:', pr['html_url'], sha)
+          PY
